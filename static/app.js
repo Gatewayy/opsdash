@@ -187,8 +187,13 @@ async function tick() {
     if (!r.ok) throw new Error("HTTP " + r.status);
     const st = await r.json();
     last = st.generated;
-    renderAttention(st); renderSuzy(st); renderHosts(st); renderUnifi(st);
-    renderMedia(st); renderSites(st); renderContainers(st); renderHome(st); renderIrc(st); renderPushes(st);
+    // one broken tile must not blank the rest
+    const failed = [];
+    for (const fn of [renderAttention, renderSuzy, renderHosts, renderUnifi, renderMedia, renderSites,
+                      renderContainers, renderHome, renderIrc, renderPushes]) {
+      try { fn(st); } catch (e) { failed.push(fn.name + ": " + e.message); console.error(fn.name, e); }
+    }
+    if (failed.length) $("pills").insertAdjacentHTML("afterbegin", `<span class="pill crit">render error: ${esc(failed.join("; "))}</span>`);
   } catch (e) {
     $("pills").innerHTML = `<span class="pill crit">dashboard backend unreachable: ${esc(e.message)}</span>`;
   }
