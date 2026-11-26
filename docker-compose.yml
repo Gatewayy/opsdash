@@ -1,0 +1,18 @@
+services:
+  opsdash:
+    build: .
+    image: opsdash:local
+    restart: unless-stopped
+    # The reverse proxy on the host reaches the app here; never publish on 0.0.0.0.
+    ports:
+      - "127.0.0.1:21095:21095"
+    volumes:
+      - ./secrets/config.json:/app/config.json:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }

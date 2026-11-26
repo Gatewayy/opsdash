@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="dark light">
+<title>ops.gatewayy.net</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23161B22'/%3E%3Cpath d='M3 11h2V7H3zm4 0h2V4H7zm4 0h2V8h-2z' fill='%239AA3AE'/%3E%3C/svg%3E">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="title">
+      <h1>ops.gatewayy.net</h1>
+      <span class="mono dim" id="refreshed">loading…</span>
+    </div>
+    <div class="pills" id="pills" aria-live="polite"></div>
+    <button type="button" class="theme" id="theme" aria-label="Toggle colour theme">auto</button>
+  </header>
+
+  <section class="tile attention" id="attention" aria-label="Needs attention">
+    <div class="h"><h2>Needs attention</h2><span>O2 · Kuma · *arr · hosts</span></div>
+    <div id="att-list"></div>
+    <details class="pushes">
+      <summary class="dim" id="push-sum">Recent pushes</summary>
+      <div id="push-list"></div>
+    </details>
+  </section>
+
+  <div class="grid">
+    <section class="tile" aria-labelledby="t-suzy"><div class="h"><h2 id="t-suzy">Suzy · Unraid</h2><span id="suzy-sub"></span></div><div id="suzy"></div></section>
+    <section class="tile" aria-labelledby="t-hosts"><div class="h"><h2 id="t-hosts">Hosts</h2><span id="hosts-sub"></span></div><div id="hosts"></div></section>
+    <section class="tile" aria-labelledby="t-unifi"><div class="h"><h2 id="t-unifi">UniFi</h2><span id="unifi-sub"></span></div><div id="unifi"></div></section>
+    <section class="tile" aria-labelledby="t-media"><div class="h"><h2 id="t-media">Media</h2><span id="media-sub"></span></div><div id="media"></div></section>
+    <section class="tile" aria-labelledby="t-sites"><div class="h"><h2 id="t-sites">Sites · Kuma + Workers</h2><span id="sites-sub"></span></div><div id="sites"></div></section>
+    <section class="tile" aria-labelledby="t-ctr"><div class="h"><h2 id="t-ctr">Containers</h2><span id="ctr-sub"></span></div><div id="ctr"></div></section>
+    <section class="tile" aria-labelledby="t-home"><div class="h"><h2 id="t-home">Home · Tempest + TRMNL</h2><span id="home-sub"></span></div><div id="home"></div></section>
+  </div>
+  <footer class="mono dim">Grey = normal · amber = warning · red = act now · data from OpenObserve, Gotify and Suzy</footer>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

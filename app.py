@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""opsdash: single-page ops dashboard for Brett's homelab.
+
+Standard library only. Reads OpenObserve (O2), Gotify and the media apps on
+Suzy, caches one JSON snapshot, and serves it plus a static page.
+Config (secrets, hosts) lives in config.json, which is never committed.
+"""
+import base64
+import concurrent.futures as cf
+import json
+import os
+import re
+import threading
+from datetime import datetime
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG = json.load(open(os.environ.get("OPSDASH_CONFIG", os.path.join(HERE, "config.json"))))
+UA = CFG.get("user_agent", "opsdash/1.0 (+https://ops.gatewayy.net)")
+FAST_EVERY = int(CFG.get("refresh_seconds", 30))
+SLOW_EVERY = 600  # 24 h aggregates: workers totals, WAN sparkline
+
+STATE = {"generated": 0, "tiles": {}, "attention": [], "errors": {}}
+SLOW = {"at": 0, "data": {}}
+LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------- helpers
+def http_json(url, headers=None, data=None, timeout=10):
+    h = {"User-Agent": UA, "Accept": "application/json"}
+    h.update(headers or {})
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        h["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "null")
+
+
+def _o2_auth():
+    o = CFG["o2"]
+    return {"Authorization": "Basic " + base64.b64encode(f'{o["user"]}:{o["pass"]}'.encode()).decode()}
+
+
+def o2(sql, minutes=5, stype="logs", size=1000):
+    end = int(time.time() * 1_000_000)
+    q = {"query": {"sql": sql, "start_time": end - minutes * 60_000_000,
+                   "end_time": end, "from": 0, "size": size}}
+    r = http_json(f'{CFG["o2"]["url"]}/api/default/_search?type={stype}', _o2_auth(), q, timeout=20)
+    return r.get("hits", [])
+
+
+def o2_api(path):
+    return http_json(f'{CFG["o2"]["url"]}{path}', _o2_auth())
+
+
+def suzy(port, path, headers=None, timeout=8):
+    return http_json(f'{CFG["suzy"]}:{port}{path}', headers, timeout=timeout)
+
+
+def latest_by(rows, key):
+    out = {}
+    for r in rows:
+        k = r.get(key)
+        if k is None:
+            continue
+        if k not in out or r["_timestamp"] > out[k]["_timestamp"]:
+            out[k] = r
+    return out
+
+
+def item(sev, text, source, since=None, link=None):
+    return {"sev": sev, "text": text, "source": source, "since": since, "link": link}
+
+
+def now_us():
+    return int(time.time() * 1_000_000)
+
+
+def link(name):
+    return CFG.get("links", {}).get(name)
+
+
+def parse_ts(s):
+    """RFC 3339 with optional nanoseconds and Z/offset -> epoch seconds."""
+    s = s.replace("Z", "+00:00")
+    m = re.match(r"(.{19})(\.\d+)?([+-]\d\d:\d\d)$", s)
+    frac = (m.group(2) or ".0")[:7]
+    return datetime.fromisoformat(m.group(1) + frac + m.group(3)).timestamp()
+
+
+# ---------------------------------------------------------------- collectors
+def c_alerts():
+    """O2 alerts whose condition matched within their last evaluation window."""
+    lst = o2_api("/api/v2/default/alerts?page_size=500").get("list", [])
+    firing, att = [], []
+    n = now_us()
+    for a in lst:
+        if not a.get("enabled"):
+            continue
+        tc = a.get("trigger_condition") or {}
+        mult = 3600 if tc.get("frequency_type") == "hours" else 60
+        window = (int(tc.get("period") or 5) * 60 + int(tc.get("frequency") or 1) * mult + 120) * 1_000_000
+        ls = a.get("last_satisfied_at") or 0
+        if ls and n - ls <= window:
+            name = a["name"]
+            crit = any(w in name for w in ("crit", "down", "offline", "silent", "hot"))
+            firing.append(name)
+            att.append(item("crit" if crit else "warn", f"O2 alert {name}", "O2", ls, link("o2_alerts")))
+    return {"total": len([a for a in lst if a.get("enabled")]), "firing": firing}, att
+
+
+def c_hosts():
+    cpu = {r["host_name"]: 1 - r["idle"] for r in o2(
+        "SELECT host_name, avg(value) AS idle FROM \"system_cpu_utilization\" WHERE state='idle' GROUP BY host_name",
+        3, "metrics")}
+    mem = {r["host_name"]: r["v"] for r in o2(
+        "SELECT host_name, avg(value) AS v FROM \"system_memory_utilization\" WHERE state='used' GROUP BY host_name",
+        3, "metrics")}
+    fs = o2("SELECT host_name, mountpoint, max(value) AS v FROM \"system_filesystem_utilization\" "
+            "GROUP BY host_name, mountpoint", 5, "metrics")
+    seen = {r["host_name"]: r["ts"] for r in o2(
+        "SELECT host_name, max(_timestamp) AS ts FROM \"system_memory_utilization\" GROUP BY host_name",
+        60, "metrics")}
+    rootmp = {"mac": "/System/Volumes/Data", "suzy": "/mnt/cache"}
+    disk, mounts = {}, {}
+    for r in fs:
+        mounts.setdefault(r["host_name"], {})[r["mountpoint"]] = r["v"]
+    for h, m in mounts.items():
+        mp = rootmp.get(h, "/")
+        if mp in m:
+            disk[h] = m[mp]
+    order = CFG.get("hosts", ["iridium", "osmium", "claude-box", "suzy", "mac"])
+    alias = CFG.get("host_alias", {"vps": "iridium"})
+    sleepy = set(CFG.get("sleepy_hosts", ["mac"]))
+    rows, att = [], []
+    n = now_us()
+    for h in set(seen) | set(cpu):
+        label = alias.get(h, h)
+        age = (n - seen[h]) / 1e6 if seen.get(h) else None
+        stale = age is None or age > 300
+        row = {"host": label, "cpu": None if stale else cpu.get(h), "mem": None if stale else mem.get(h),
+               "disk": disk.get(h), "age_s": age, "stale": stale, "sleepy": h in sleepy}
+        rows.append(row)
+        if stale and h not in sleepy:
+            att.append(item("crit", f"{label}: no metrics for {int((age or 3600) // 60)} min", "O2", seen.get(h)))
+        for k, warn, crit in (("cpu", .85, .95), ("mem", .90, .95), ("disk", .85, .92)):
+            v = row[k]
+            if v is not None and v >= warn:
+                att.append(item("crit" if v >= crit else "warn", f"{label}: {k} {v * 100:.0f}%", "O2"))
+    rows.sort(key=lambda r: order.index(r["host"]) if r["host"] in order else 99)
+    sm = mounts.get("suzy", {})
+    for mp in ("/mnt/disk1", "/mnt/disk2", "/mnt/disk3", "/mnt/cache"):
+        v = sm.get(mp)
+        if v is not None and v >= .85:
+            att.append(item("crit" if v >= .92 else "warn", f"Suzy {mp}: {v * 100:.0f}% full", "O2"))
+    return {"rows": rows, "suzy_mounts": sm}, att
+
+
+def c_suzy():
+    temps = latest_by(o2("SELECT * FROM \"suzy_temps\" ORDER BY _timestamp DESC", 5, size=200), "sensor")
+    t = {k: v.get("value") for k, v in temps.items()}
+    att = []
+    pkg = t.get("CPU Temp")
+    if pkg is not None and pkg >= 85:
+        att.append(item("crit" if pkg >= 95 else "warn", f"Suzy CPU {pkg:.0f} °C", "O2"))
+    disks = {k: v.get("value") for k, v in temps.items() if v.get("kind") == "disk"}
+    for d, v in disks.items():
+        if v is not None and v >= 55:
+            att.append(item("crit" if v >= 60 else "warn", f"Suzy {d} {v:.0f} °C", "O2"))
+    fans = {k: v.get("value") for k, v in temps.items() if v.get("kind") == "fan"}
+    return {"cpu_temp": pkg, "mb_temp": t.get("MB Temp"), "disk_temps": disks, "fans": fans}, att
+
+
+def c_containers():
+    rows = o2("SELECT * FROM \"containers\" ORDER BY _timestamp DESC", 4, size=2000)
+    last = {}
+    for r in rows:
+        last[r["host"]] = max(last.get(r["host"], 0), r["_timestamp"])
+    cur = [r for r in rows if r["_timestamp"] == last.get(r["host"])]
+    alias = CFG.get("host_alias", {"vps": "iridium"})
+    running = sum(1 for r in cur if r.get("state") == "running")
+    down = [r for r in cur if r.get("down")]
+    att = [item("crit", f'{alias.get(r["host"], r["host"])}: container {r["container"]} '
+                        f'{r.get("status") or r.get("state")}', "O2", r["_timestamp"]) for r in down]
+    top = o2("SELECT container_name, host_name, avg(value) AS cpu FROM \"container_cpu_utilization\" "
+             "GROUP BY container_name, host_name ORDER BY cpu DESC LIMIT 6", 3, "metrics")
+    names = "','".join(t["container_name"].replace("'", "") for t in top)
+    mem = {}
+    if names:
+        mem = {r["container_name"]: r["m"] for r in o2(
+            "SELECT container_name, avg(value) AS m FROM \"container_memory_usage_total\" "
+            f"WHERE container_name IN ('{names}') GROUP BY container_name", 3, "metrics")}
+    per_host = {}
+    for r in cur:
+        h = alias.get(r["host"], r["host"])
+        per_host[h] = per_host.get(h, 0) + (1 if r.get("state") == "running" else 0)
+    return {"running": running, "total": len(cur), "per_host": per_host,
+            "down": [r["container"] for r in down],
+            "top": [{"name": t["container_name"], "host": alias.get(t["host_name"], t["host_name"]),
+                     "cpu": t["cpu"], "mem": mem.get(t["container_name"])} for t in top]}, att
+
+
+def c_unifi():
+    rows = o2("SELECT * FROM \"unifi_state\" ORDER BY _timestamp DESC", 4, size=400)
+    if not rows:
+        return {"stale": True}, [item("crit", "UniFi: no state scrape for 4 min", "O2", None, link("unifi"))]
+    ts = max(r["_timestamp"] for r in rows)
+    cur = [r for r in rows if r["_timestamp"] == ts]
+    devs = [r for r in cur if r.get("kind") == "device"]
+    health = {r["subsystem"]: r for r in cur if r.get("kind") == "health"}
+    att = []
+    for d in devs:
+        if d.get("state") != 1:
+            att.append(item("crit", f'UniFi: {d["name"]} state {d.get("state")}', "O2", ts, link("unifi")))
+    for s, h in health.items():
+        if h.get("status") not in (None, "ok"):
+            att.append(item("warn", f"UniFi {s}: {h.get('status')}", "O2", ts, link("unifi")))
+
+    def last(metric):
+        r = o2(f"SELECT value FROM \"{metric}\" WHERE name='Newton' ORDER BY _timestamp DESC LIMIT 1", 5, "metrics")
+        return r[0]["value"] if r else None
+    gw = next((d for d in devs if d.get("type") == "udm" and not d.get("uplink_parent")), None)
+    www = health.get("www") or {}
+    return {"rx": last("unpoller_device_wan_receive_rate_bytes"),
+            "tx": last("unpoller_device_wan_transmit_rate_bytes"),
+            "isp": (health.get("wan") or {}).get("isp_name"),
+            "latency": www.get("latency"), "drops": www.get("drops"),
+            "wan_uptime": gw.get("uptime") if gw else None,
+            "clients": sum(d.get("num_sta") or 0 for d in devs if d.get("type") == "udm"),
+            "devices": [{"name": d["name"], "type": d.get("type"), "state": d.get("state"),
+                         "clients": d.get("num_sta"), "signal": d.get("uplink_signal"),
+                         "uplink": d.get("uplink_type"), "temp": d.get("cpu_temp"),
+                         "upgradable": d.get("upgradable")}
+                        for d in sorted(devs, key=lambda d: (d.get("type") != "udm", d["name"]))]}, att
+
+
+def c_sites():
+    rows = o2("SELECT * FROM \"kuma_status\" ORDER BY _timestamp DESC", 8, size=1000)
+    cur = latest_by(rows, "monitor_id")
+    mons, att = [], []
+    for m in cur.values():
+        st = m.get("status")
+        sev = "ok" if st == 1 else ("info" if st == 3 else ("warn" if st == 2 else "crit"))
+        mons.append({"name": m.get("monitor_name"), "target": m.get("target"), "sev": sev,
+                     "ms": m.get("response_ms"), "status": m.get("status_text")})
+        if sev in ("crit", "warn"):
+            att.append(item(sev, f'Kuma: {m.get("monitor_name")} {m.get("status_text")}', "Kuma",
+                            m["_timestamp"], link("kuma")))
+    rank = {"crit": 0, "warn": 1, "info": 2, "ok": 3}
+    mons.sort(key=lambda x: (rank[x["sev"]], (x["name"] or "").lower()))
+    return {"monitors": mons, "workers": SLOW["data"].get("workers")}, att
+
+
+def c_home():
+    w = o2("SELECT * FROM \"weather\" ORDER BY _timestamp DESC LIMIT 1", 15)
+    t = latest_by(o2("SELECT * FROM \"trmnl\" ORDER BY _timestamp DESC", 60, size=50), "device_id")
+    att = []
+    wx = w[0] if w else None
+    if not wx:
+        att.append(item("warn", "Tempest: no observation for 15 min", "O2", None, link("weather")))
+    panels = sorted(({"name": p.get("panel"), "pct": p.get("percent"), "min": p.get("minutes_since_ping"),
+                      "v": p.get("voltage")} for p in t.values()), key=lambda p: p["name"] or "")
+    keys = ("temp", "feels", "rh", "wind", "gust", "dir", "baro", "baro_trend", "rain_day", "battery",
+            "day_hi", "day_lo", "uv")
+    return {"wx": wx and {k: wx.get(k) for k in keys}, "wx_ts": wx and wx["_timestamp"], "panels": panels}, att
+
+
+def c_gotify():
+    g = CFG["gotify"]
+    h = {"X-Gotify-Key": g["token"]}
+    apps = {a["id"]: a["name"] for a in http_json(f'{g["url"]}/application', h)}
+    msgs = http_json(f'{g["url"]}/message?limit=50', h).get("messages", [])
+    cutoff = time.time() - 86400
+    out = []
+    for m in msgs:
+        try:
+            t = parse_ts(m["date"])
+        except Exception:
+            continue
+        if t >= cutoff and (m.get("priority") or 0) >= 5:
+            out.append({"app": apps.get(m["appid"], "?"), "title": m.get("title"), "prio": m.get("priority"),
+                        "ts": int(t * 1_000_000)})
+    return {"recent": out[:8], "count24": len(out)}, []
+
+
+def arr(name, ver):
+    a = CFG["arr"][name]
+    h = {"X-Api-Key": a["key"]}
+    health = suzy(a["port"], f"/api/{ver}/health", h)
+    res = {"name": name, "health": [x for x in health if x.get("type") in ("warning", "error")]}
+    if name != "prowlarr":
+        q = suzy(a["port"], f"/api/{ver}/queue?pageSize=100", h)
+        recs = q.get("records", [])
+        res["queue"] = q.get("totalRecords", len(recs))
+        res["stuck"] = [{"title": r.get("title"), "state": r.get("trackedDownloadState"),
+                         "status": r.get("trackedDownloadStatus")}
+                        for r in recs if r.get("trackedDownloadStatus") in ("warning", "error")]
+    return res
+
+
+def c_media():
+    att, out = [], {"arrs": [], "streams": [], "sab": None, "abs": None, "errors": []}
+    for name, ver in (("sonarr", "v3"), ("radarr", "v3"), ("lidarr", "v1"), ("prowlarr", "v1")):
+        if name not in CFG.get("arr", {}):
+            continue
+        try:
+            r = arr(name, ver)
+            out["arrs"].append(r)
+            for h in r["health"]:
+                att.append(item("crit" if h["type"] == "error" else "warn",
+                                f'{name.title()}: {h.get("message")}', name.title()))
+            for s in r.get("stuck", []):
+                att.append(item("warn", f'{name.title()}: {s["title"]} ({s["state"]})', name.title()))
+        except Exception as e:
+            out["errors"].append(f"{name}: {e}")
+            att.append(item("warn", f"{name.title()} unreachable: {e}", "opsdash"))
+    try:
+        t = CFG["tautulli"]
+        d = suzy(t["port"], f'/api/v2?apikey={t["key"]}&cmd=get_activity')["response"]["data"]
+        for s in d.get("sessions", []):
+            out["streams"].append({"user": s.get("friendly_name"), "title": s.get("full_title"),
+                                   "decision": s.get("transcode_decision"), "quality": s.get("quality_profile"),
+                                   "state": s.get("state"), "player": s.get("player")})
+        out["bandwidth"] = d.get("total_bandwidth")
+    except Exception as e:
+        out["errors"].append(f"tautulli: {e}")
+    try:
+        s = CFG["sab"]
+        q = suzy(s["port"], f'/api?mode=queue&output=json&apikey={s["key"]}')["queue"]
+        out["sab"] = {"status": q.get("status"), "speed": q.get("speed"), "items": int(q.get("noofslots") or 0),
+                      "left": q.get("sizeleft"), "paused": q.get("paused")}
+    except Exception as e:
+        out["errors"].append(f"sabnzbd: {e}")
+    try:
+        a = CFG["abs"]
+        d = suzy(a["port"], "/api/users/online", {"Authorization": f'Bearer {a["token"]}'})
+        out["abs"] = [{"user": u.get("username"), "title": (u.get("session") or {}).get("displayTitle")}
+                      for u in d.get("usersOnline", []) if u.get("session")]
+    except Exception as e:
+        out["errors"].append(f"audiobookshelf: {e}")
+    return out, att
+
+
+# ---------------------------------------------------------------- slow (24 h)
+def refresh_slow():
+    data = {}
+    try:
+        r = o2("SELECT count(*) AS n, sum(CASE WHEN http_response_status_code >= 500 THEN 1 ELSE 0 END) AS e "
+               "FROM \"workers\" WHERE http_response_status_code IS NOT NULL", 1440)
+        data["workers"] = r[0] if r else None
+    except Exception as e:
+        data["workers_error"] = str(e)
+    try:
+        data["wan_spark"] = [{"t": r["t"], "rx": r["v"]} for r in o2(
+            "SELECT histogram(_timestamp, '20 minute') AS t, avg(value) AS v FROM "
+            "\"unpoller_device_wan_receive_rate_bytes\" WHERE name='Newton' GROUP BY t ORDER BY t",
+            1440, "metrics")]
+    except Exception as e:
+        data["wan_spark_error"] = str(e)
+    SLOW["data"] = data
+    SLOW["at"] = time.time()
+
+
+COLLECTORS = {"alerts": c_alerts, "hosts": c_hosts, "suzy": c_suzy, "containers": c_containers,
+              "unifi": c_unifi, "sites": c_sites, "home": c_home, "gotify": c_gotify, "media": c_media}
+
+
+def refresh():
+    if time.time() - SLOW["at"] > SLOW_EVERY:
+        try:
+            refresh_slow()
+        except Exception:
+            traceback.print_exc()
+    tiles, att, errors = {}, [], {}
+    with cf.ThreadPoolExecutor(max_workers=len(COLLECTORS)) as ex:
+        futs = {ex.submit(fn): name for name, fn in COLLECTORS.items()}
+        for f in cf.as_completed(futs):
+            name = futs[f]
+            try:
+                tiles[name], a = f.result()
+                att.extend(a)
+            except Exception as e:
+                errors[name] = f"{type(e).__name__}: {e}"
+                att.append(item("warn", f"opsdash collector '{name}' failed: {e}", "opsdash"))
+    tiles["unifi"] = dict(tiles.get("unifi") or {}, spark=SLOW["data"].get("wan_spark"))
+    rank = {"crit": 0, "warn": 1}
+    att.sort(key=lambda x: (rank.get(x["sev"], 2), -(x.get("since") or 0)))
+    with LOCK:
+        STATE.update(generated=int(time.time()), tiles=tiles, attention=att, errors=errors,
+                     links=CFG.get("links", {}), refresh=FAST_EVERY)
+
+
+def loop():
+    while True:
+        t0 = time.time()
+        time.sleep(max(5, FAST_EVERY - (time.time() - t0)))
+        try:
+            refresh()
+        except Exception:
+            traceback.print_exc()
+
+
+# ---------------------------------------------------------------- http
+STATIC = os.path.join(HERE, "static")
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json"}
+
+
+class H(BaseHTTPRequestHandler):
+    server_version = "opsdash"
+    sys_version = ""
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype, cache="no-store"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                         "frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path).path
+        if p == "/healthz":
+            ok = time.time() - STATE["generated"] < FAST_EVERY * 4
+            return self.send(200 if ok else 503, b"ok" if ok else b"stale", "text/plain")
+        if p == "/api/state":
+            with LOCK:
+                body = json.dumps(STATE).encode()
+            return self.send(200, body, "application/json")
+        if p == "/robots.txt":
+            return self.send(200, b"User-agent: *\nDisallow: /\n", "text/plain")
+        if p == "/":
+            p = "/index.html"
+        f = os.path.normpath(os.path.join(STATIC, p.lstrip("/")))
+        if not f.startswith(STATIC + os.sep) or not os.path.isfile(f):
+            return self.send(404, b"not found", "text/plain")
+        with open(f, "rb") as fh:
+            return self.send(200, fh.read(), TYPES.get(os.path.splitext(f)[1], "application/octet-stream"),
+                             "no-cache")
+
+
+if __name__ == "__main__":
+    refresh()
+    threading.Thread(target=loop, daemon=True).start()
+    addr = (CFG.get("listen", "127.0.0.1"), int(CFG.get("port", 21095)))
+    print(f"opsdash on http://{addr[0]}:{addr[1]}", flush=True)
+    ThreadingHTTPServer(addr, H).serve_forever()
