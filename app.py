@@ -286,7 +286,44 @@ def c_gotify():
         if t >= cutoff and (m.get("priority") or 0) >= 5:
             out.append({"app": apps.get(m["appid"], "?"), "title": m.get("title"), "prio": m.get("priority"),
                         "ts": int(t * 1_000_000)})
-    return {"recent": out[:8], "count24": len(out)}, []
+    # group repeats so flapping alerts stand out: strip words that only say which way it flipped
+    def key(m):
+        t = re.sub(r"\(\s*\d+\s*°?\s*[FC]\)", "", m["title"] or "")
+        t = re.sub(r"\b(above|below|up|down|returned to normal temperature|is hot|is|notice|warning|alert)\b",
+                   "", t, flags=re.I)
+        t = re.sub(r"[^\w\s:.-]", "", t)
+        return m["app"] + " · " + re.sub(r"\s+", " ", t).strip(" -:·")
+    groups = {}
+    for m in out:
+        g = groups.setdefault(key(m), {"source": key(m), "n": 0, "last": 0, "prio": 0})
+        g["n"] += 1
+        g["last"] = max(g["last"], m["ts"])
+        g["prio"] = max(g["prio"], m["prio"] or 0)
+    top = sorted(groups.values(), key=lambda g: (-g["n"], -g["last"]))[:7]
+    return {"recent": out[:8], "count24": len(out), "groups": top, "sources": len(groups)}, []
+
+
+def c_irc():
+    ircd = o2("SELECT * FROM \"osmium_ircd\" ORDER BY _timestamp DESC LIMIT 1", 5)
+    znc = o2("SELECT * FROM \"osmium_znc\" ORDER BY _timestamp DESC", 4, size=100)
+    att = []
+    i = ircd[0] if ircd else None
+    if not i:
+        att.append(item("crit", "Osmium: no ircd stats for 5 min", "O2"))
+    else:
+        if not i.get("ircd_running"):
+            att.append(item("crit", "Osmium: ircd not running", "O2", i["_timestamp"]))
+        elif not i.get("uplink_up"):
+            att.append(item("crit", "Osmium: no uplink to AfterNET hub", "O2", i["_timestamp"]))
+    summ = latest_by([z for z in znc if z.get("kind") == "summary"], "kind").get("summary")
+    nets = latest_by([z for z in znc if z.get("kind") == "network"], "network")
+    keep = ("clients_tls", "clients_plain", "clients_local_sockets", "uplink_up", "uplink_rtt_ms",
+            "ircd_running", "ircd_uptime_s", "ircd_rss_mb", "ircd_open_fds")
+    return {"ircd": i and {k: i.get(k) for k in keep},
+            "znc": summ and {k: summ.get(k) for k in ("networks_configured", "networks_connected",
+                                                      "clients_attached", "znc_uptime_s", "znc_running")},
+            "networks": sorted(({"name": n, "up": bool(v.get("connected")), "rtt": v.get("rtt_ms")}
+                                for n, v in nets.items()), key=lambda x: x["name"].lower())}, att
 
 
 def arr(name, ver):
@@ -299,7 +336,8 @@ def arr(name, ver):
         recs = q.get("records", [])
         res["queue"] = q.get("totalRecords", len(recs))
         res["stuck"] = [{"title": r.get("title"), "state": r.get("trackedDownloadState"),
-                         "status": r.get("trackedDownloadStatus")}
+                         "status": r.get("trackedDownloadStatus"),
+                         "why": next((msg for m in r.get("statusMessages", []) for msg in m.get("messages", [])), "")}
                         for r in recs if r.get("trackedDownloadStatus") in ("warning", "error")]
     return res
 
@@ -316,7 +354,9 @@ def c_media():
                 att.append(item("crit" if h["type"] == "error" else "warn",
                                 f'{name.title()}: {h.get("message")}', name.title()))
             for s in r.get("stuck", []):
-                att.append(item("warn", f'{name.title()}: {s["title"]} ({s["state"]})', name.title()))
+                why = f' — {s["why"]}' if s.get("why") else ""
+                att.append(item("warn", f'{name.title()}: {s["title"]} ({s["state"]}){why}', name.title(),
+                                None, link(name)))
         except Exception as e:
             out["errors"].append(f"{name}: {e}")
             att.append(item("warn", f"{name.title()} unreachable: {e}", "opsdash"))
@@ -363,12 +403,19 @@ def refresh_slow():
             1440, "metrics")]
     except Exception as e:
         data["wan_spark_error"] = str(e)
+    try:
+        # UniFi's www "drops" is a running counter; the useful number is how much it grew
+        r = o2("SELECT max(drops) - min(drops) AS d FROM \"unifi_state\" WHERE kind='health' AND subsystem='www'", 1440)
+        data["www_drops_24h"] = r[0]["d"] if r else None
+    except Exception as e:
+        data["www_drops_error"] = str(e)
     SLOW["data"] = data
     SLOW["at"] = time.time()
 
 
 COLLECTORS = {"alerts": c_alerts, "hosts": c_hosts, "suzy": c_suzy, "containers": c_containers,
-              "unifi": c_unifi, "sites": c_sites, "home": c_home, "gotify": c_gotify, "media": c_media}
+              "unifi": c_unifi, "sites": c_sites, "home": c_home, "gotify": c_gotify, "media": c_media,
+              "irc": c_irc}
 
 
 def refresh():
@@ -388,7 +435,8 @@ def refresh():
             except Exception as e:
                 errors[name] = f"{type(e).__name__}: {e}"
                 att.append(item("warn", f"opsdash collector '{name}' failed: {e}", "opsdash"))
-    tiles["unifi"] = dict(tiles.get("unifi") or {}, spark=SLOW["data"].get("wan_spark"))
+    tiles["unifi"] = dict(tiles.get("unifi") or {}, spark=SLOW["data"].get("wan_spark"),
+                          drops24=SLOW["data"].get("www_drops_24h"))
     rank = {"crit": 0, "warn": 1}
     att.sort(key=lambda x: (rank.get(x["sev"], 2), -(x.get("since") or 0)))
     with LOCK:

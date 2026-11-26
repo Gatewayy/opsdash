@@ -43,11 +43,34 @@ function renderAttention(st) {
   $("att-list").innerHTML = a.length
     ? `<div class="list">${a.map((x) => `<div class="r att ${x.sev}"><span class="txt"><b class="${x.sev}">${x.sev.toUpperCase()}</b>${L(x.link, esc(x.text))}</span><span class="mono">${ago(x.since)}</span></div>`).join("")}</div>`
     : `<div class="allgood">Nothing needs you. All checks normal.</div>`;
-  const g = st.tiles.gotify;
-  if (g && !$("push-list").closest("details").open) {
-    $("push-sum").textContent = `Recent pushes · ${g.count24} in 24 h`;
-    $("push-list").innerHTML = `<div class="list">${(g.recent || []).map((m) => `<div class="r"><span>${esc(m.app)}: ${esc(m.title)}</span><span class="mono">${ago(m.ts)}</span></div>`).join("")}</div>`;
-  }
+}
+
+function renderPushes(st) {
+  const g = st.tiles.gotify || {};
+  const n = g.count24 ?? 0;
+  // more than ~2 an hour on average means something is too chatty
+  $("push-sub").innerHTML = L(st.links?.gotify, `<span class="${n > 48 ? "warn" : "ok"}">${n} from ${g.sources ?? 0} sources</span>`);
+  const groups = g.groups || [];
+  $("push").innerHTML = groups.length
+    ? `<table><thead><tr><th>noisiest</th><th class="n">count</th><th class="n">last</th></tr></thead><tbody>${groups.map((x) => `<tr><td>${esc(x.source)}</td><td class="n ${x.n >= 6 ? "warn" : ""}">${x.n}</td><td class="n">${ago(x.last)}</td></tr>`).join("")}</tbody></table><div class="mono dim">amber = 6+ repeats in 24 h: likely flapping, tune the alert</div>`
+    : `<div class="allgood">No pushes in 24 h.</div>`;
+}
+
+function renderIrc(st) {
+  const t = st.tiles.irc || {}, i = t.ircd, z = t.znc;
+  if (!i) { $("irc-sub").innerHTML = `<span class="crit">no data</span>`; $("irc").innerHTML = ""; return; }
+  const ok = i.ircd_running && i.uplink_up;
+  $("irc-sub").innerHTML = `<span class="${ok ? "ok" : "crit"}">${i.ircd_running ? (i.uplink_up ? "linked" : "no uplink") : "ircd down"} · up ${dur(i.ircd_uptime_s)}</span>`;
+  const nets = t.networks || [];
+  $("irc").innerHTML = `
+    <div class="big">
+      <div><div class="mono dim">clients</div><div class="v">${(i.clients_tls || 0) + (i.clients_plain || 0)}</div></div>
+      <div><div class="mono dim">TLS</div><div class="v">${Math.round(((i.clients_tls || 0) / Math.max(1, (i.clients_tls || 0) + (i.clients_plain || 0))) * 100)}%</div></div>
+      <div><div class="mono dim">hub rtt</div><div class="v">${i.uplink_rtt_ms == null ? "—" : Math.round(i.uplink_rtt_ms)} <small>ms</small></div></div>
+    </div>
+    <div class="r"><span>ZNC</span><span class="mono ${z && z.networks_connected < z.networks_configured ? "warn" : ""}">${z ? `${z.networks_connected}/${z.networks_configured} networks · ${z.clients_attached} clients attached` : "no data"}</span></div>
+    <div class="sites">${nets.map((n) => `<span class="${n.up ? "" : "crit"}"><i class="dot ${n.up ? "" : "crit"}"></i>${esc(n.name)}${n.rtt ? ` <span class="mono dim">${Math.round(n.rtt)} ms</span>` : ""}</span>`).join("")}</div>
+    <div class="mono dim">ircd ${i.ircd_rss_mb?.toFixed(1)} MB · ${i.ircd_open_fds} fds</div>`;
 }
 
 function renderSuzy(st) {
@@ -97,7 +120,7 @@ function renderUnifi(st) {
     </div>
     ${spark(u.spark)}
     <div class="list">${(u.devices || []).map((d) => `<div class="r"><span class="${d.state === 1 ? "" : "crit"}">${esc(d.name)}</span><span class="mono">${d.state === 1 ? "online" : "state " + esc(d.state)} · ${d.clients ?? 0} clients${d.signal != null ? " · " + d.signal + " dBm" : ""}${d.upgradable ? ' · <span class="warn">update</span>' : ""}</span></div>`).join("")}</div>
-    <div class="mono dim">${u.clients ?? 0} clients · ${u.drops ?? 0} internet drops (UniFi count)</div>`;
+    <div class="mono dim">${u.clients ?? 0} clients · <span class="${u.drops24 > 0 ? "warn" : ""}">${u.drops24 == null ? "—" : u.drops24} internet drops in 24 h</span></div>`;
 }
 
 function renderMedia(st) {
@@ -165,7 +188,7 @@ async function tick() {
     const st = await r.json();
     last = st.generated;
     renderAttention(st); renderSuzy(st); renderHosts(st); renderUnifi(st);
-    renderMedia(st); renderSites(st); renderContainers(st); renderHome(st);
+    renderMedia(st); renderSites(st); renderContainers(st); renderHome(st); renderIrc(st); renderPushes(st);
   } catch (e) {
     $("pills").innerHTML = `<span class="pill crit">dashboard backend unreachable: ${esc(e.message)}</span>`;
   }
