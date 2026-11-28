@@ -343,7 +343,7 @@ def arr(name, ver):
 
 
 def c_media():
-    att, out = [], {"arrs": [], "streams": [], "sab": None, "abs": None, "errors": []}
+    att, out = [], {"arrs": [], "streams": [], "sab": None, "abs": None, "abs_status": None, "libation": None, "errors": []}
     for name, ver in (("sonarr", "v3"), ("radarr", "v3"), ("lidarr", "v1"), ("prowlarr", "v1")):
         if name not in CFG.get("arr", {}):
             continue
@@ -379,11 +379,43 @@ def c_media():
         out["errors"].append(f"sabnzbd: {e}")
     try:
         a = CFG["abs"]
-        d = suzy(a["port"], "/api/users/online", {"Authorization": f'Bearer {a["token"]}'})
-        out["abs"] = [{"user": u.get("username"), "title": (u.get("session") or {}).get("displayTitle")}
-                      for u in d.get("usersOnline", []) if u.get("session")]
+        h = {"Authorization": f'Bearer {a["token"]}'}
+        d = suzy(a["port"], "/api/users/online", h)
+        names = {u.get("id"): u.get("username") for u in d.get("usersOnline", [])}
+        methods = {0: "direct play", 1: "direct stream", 2: "transcode", 3: "local"}
+        out["abs"] = []
+        for s in d.get("openSessions", []):
+            dev = s.get("deviceInfo") or {}
+            dur, cur = s.get("duration") or 0, s.get("currentTime") or 0
+            out["abs"].append({"user": names.get(s.get("userId"), "?"), "title": s.get("displayTitle"),
+                               "author": s.get("displayAuthor"), "method": methods.get(s.get("playMethod"), ""),
+                               "pct": round(100 * cur / dur) if dur else None,
+                               "device": dev.get("clientName") or dev.get("deviceName") or dev.get("model")
+                               or s.get("mediaPlayer")})
+        out["abs_status"] = {"online": len(d.get("usersOnline", []))}
+        inbox_id = a.get("inbox_library")
+        if inbox_id:
+            r = suzy(a["port"], f"/api/libraries/{inbox_id}/items?limit=1", h)
+            out["abs_status"]["inbox"] = r.get("total")
     except Exception as e:
         out["errors"].append(f"audiobookshelf: {e}")
+        att.append(item("warn", f"Audiobookshelf unreachable: {e}", "Audiobookshelf", None, link("abs")))
+    try:
+        r = o2('SELECT * FROM "libation" ORDER BY _timestamp DESC', 120, size=1)
+        lib = r[0] if r else None
+        out["libation"] = lib
+        if not lib:
+            att.append(item("warn", "Libation watcher silent for 2 h (no rows in O2 `libation`)", "Libation"))
+        else:
+            truthy = lambda v: v in (True, "true", 1, "1")
+            if truthy(lib.get("failing")):
+                att.append(item("crit", "Libation: downloads failing (license denied / throttled / error)", "Libation"))
+            if truthy(lib.get("stale")):
+                att.append(item("warn", "Libation: no scan in 7+ h", "Libation"))
+            if not truthy(lib.get("running")):
+                att.append(item("crit", "Libation container not running", "Libation"))
+    except Exception as e:
+        out["errors"].append(f"libation: {e}")
     return out, att
 
 

@@ -129,7 +129,7 @@ function renderMedia(st) {
   $("media-sub").innerHTML = L(st.links?.tautulli, `<span class="ok">${streams} stream${streams === 1 ? "" : "s"}</span>`);
   const rows = [];
   (m.streams || []).forEach((s) => rows.push(`<div class="r"><span>Plex · ${esc(s.user)} · ${esc(s.title)}</span><span class="mono">${esc(s.decision)}${s.quality ? " · " + esc(s.quality) : ""}</span></div>`));
-  (m.abs || []).forEach((s) => rows.push(`<div class="r"><span>Audiobookshelf · ${esc(s.user)} · ${esc(s.title)}</span><span class="mono">listening</span></div>`));
+  (m.abs || []).forEach((s) => rows.push(`<div class="r"><span>ABS · ${esc(s.user)} · ${esc(s.title)}${s.author ? " — " + esc(s.author) : ""}</span><span class="mono">${[s.method, s.pct != null ? s.pct + " %" : "", s.device].filter(Boolean).map(esc).join(" · ")}</span></div>`));
   if (!rows.length) rows.push(`<div class="dim">Nothing playing</div>`);
   const arrs = (m.arrs || []).map((a) => {
     const issues = (a.health || []).length, stuck = (a.stuck || []).length;
@@ -141,6 +141,19 @@ function renderMedia(st) {
     return `<div class="r"><span>${L(st.links?.[a.name], esc(a.name[0].toUpperCase() + a.name.slice(1)))}</span><span class="mono">${bits.join(" · ")}</span></div>`;
   });
   if (m.sab) arrs.push(`<div class="r"><span>SABnzbd</span><span class="mono">${esc(m.sab.status)}${m.sab.items ? " · " + m.sab.items + " items · " + esc(m.sab.left) + " left" : ""}</span></div>`);
+  if (m.abs_status) arrs.push(`<div class="r"><span>${L(st.links?.abs, "Audiobookshelf")}</span><span class="mono">${m.abs_status.online} online${m.abs_status.inbox != null ? " · " : ""}${m.abs_status.inbox ? `<span class="warn">${m.abs_status.inbox} in Libation Inbox</span>` : m.abs_status.inbox === 0 ? "inbox empty" : ""}</span></div>`);
+  const lb = m.libation;
+  if (lb) {
+    const t = (v) => v === true || v === "true" || v === 1;
+    const bits = [];
+    if (!t(lb.running)) bits.push('<span class="crit">not running</span>');
+    else if (t(lb.failing)) bits.push('<span class="crit">downloads failing</span>');
+    else if (t(lb.stale)) bits.push('<span class="warn">no scan 7+ h</span>');
+    else bits.push("ok");
+    if (lb.last_scan_min != null) bits.push(`scan ${dur(lb.last_scan_min * 60)} ago`);
+    if (lb.downloaded_24h) bits.push(`${lb.downloaded_24h} downloaded 24 h`);
+    arrs.push(`<div class="r"><span>Libation</span><span class="mono">${bits.join(" · ")}</span></div>`);
+  }
   (m.errors || []).forEach((e) => arrs.push(`<div class="r"><span class="warn">${esc(e)}</span></div>`));
   $("media").innerHTML = `<div class="list">${rows.join("")}</div><div class="sep"></div><div class="list">${arrs.join("")}</div>`;
 }
