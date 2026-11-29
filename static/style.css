@@ -67,7 +67,7 @@ td.n.warn { color: var(--warn); } td.n.crit { color: var(--crit); }
 .sites span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--fill); margin-right: 6px; }
 .dot.crit { background: var(--crit); } .dot.warn { background: var(--warn); }
-.sep { height: 1px; background: var(--line); }
+.sep { height: 1px; background: var(--line); margin: 10px 0; }
 svg.spark { width: 100%; height: 48px; display: block; }
 svg.spark polyline { fill: none; stroke: var(--fill); stroke-width: 1.5; }
 .pushes summary { cursor: pointer; font-size: 12px; min-height: 24px; }
