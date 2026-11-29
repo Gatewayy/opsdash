@@ -83,13 +83,13 @@ function renderSuzy(st) {
     <div class="big">
       <div><div class="mono dim">CPU</div><div class="v ${sevOf(h.cpu, .85, .95)}">${pct(h.cpu)}</div></div>
       <div><div class="mono dim">MEM</div><div class="v ${sevOf(h.mem, .9, .95)}">${pct(h.mem)}</div></div>
-      <div><div class="mono dim">CPU °C</div><div class="v ${t >= 95 ? "crit" : t >= 85 ? "warn" : ""}">${t == null ? "—" : Math.round(t)}</div></div>
+      <div><div class="mono dim">CPU °F</div><div class="v ${t >= 95 ? "crit" : t >= 85 ? "warn" : ""}">${t == null ? "—" : Math.round(t * 9 / 5 + 32)}</div></div>
     </div>
     <div class="list">
       ${["disk1", "disk2", "disk3"].map((d) => bar(d, m["/mnt/" + d])).join("")}
       ${bar("cache", m["/mnt/cache"])}
     </div>
-    <div class="mono dim">disk °C ${["parity", "disk1", "disk2", "disk3", "cache", "cache2"].filter((k) => dt[k] != null).map((k) => `${k} <span class="${dt[k] >= 60 ? "crit" : dt[k] >= 55 ? "warn" : ""}">${Math.round(dt[k])}</span>`).join(" · ")}</div>`;
+    <div class="mono dim">disk °F ${["parity", "disk1", "disk2", "disk3", "cache", "cache2"].filter((k) => dt[k] != null).map((k) => `${k} <span class="${dt[k] >= 60 ? "crit" : dt[k] >= 55 ? "warn" : ""}">${Math.round(dt[k] * 9 / 5 + 32)}</span>`).join(" · ")}</div>`;
 }
 
 function renderHosts(st) {

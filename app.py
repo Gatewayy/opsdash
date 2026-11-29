@@ -168,11 +168,11 @@ def c_suzy():
     att = []
     pkg = t.get("CPU Temp")
     if pkg is not None and pkg >= 85:
-        att.append(item("crit" if pkg >= 95 else "warn", f"Suzy CPU {pkg:.0f} °C", "O2"))
+        att.append(item("crit" if pkg >= 95 else "warn", f"Suzy CPU {pkg * 9 / 5 + 32:.0f} °F", "O2"))
     disks = {k: v.get("value") for k, v in temps.items() if v.get("kind") == "disk"}
     for d, v in disks.items():
         if v is not None and v >= 55:
-            att.append(item("crit" if v >= 60 else "warn", f"Suzy {d} {v:.0f} °C", "O2"))
+            att.append(item("crit" if v >= 60 else "warn", f"Suzy {d} {v * 9 / 5 + 32:.0f} °F", "O2"))
     fans = {k: v.get("value") for k, v in temps.items() if v.get("kind") == "fan"}
     return {"cpu_temp": pkg, "mb_temp": t.get("MB Temp"), "disk_temps": disks, "fans": fans}, att
 
