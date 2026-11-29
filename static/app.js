@@ -140,6 +140,21 @@ function renderMedia(st) {
     if (!bits.length) bits.push("ok");
     return `<div class="r"><span>${L(st.links?.[a.name], esc(a.name[0].toUpperCase() + a.name.slice(1)))}</span><span class="mono">${bits.join(" · ")}</span></div>`;
   });
+  const px = m.plex;
+  if (px) {
+    const bits = [];
+    bits.push(px.connected === false ? '<span class="crit">unreachable</span>' : "ok");
+    const live = [["transcode", px.transcode], ["direct stream", px.direct_stream], ["direct play", px.direct_play]]
+      .filter(([, n]) => n).map(([k, n]) => `${n} ${k}`);
+    if (live.length) bits.push(live.join(", "));
+    if (px.bandwidth) bits.push(`${(px.bandwidth / 1000).toFixed(1)} Mbps`);
+    const lib = px.libraries || {};
+    const fmt = (n) => Number(n).toLocaleString();
+    if (lib.movies) bits.push(`${fmt(lib.movies)} movies`);
+    if (lib.episodes) bits.push(`${fmt(lib.episodes)} ep`);
+    const title = px.version ? `Plex ${px.version}` : "Plex";
+    arrs.unshift(`<div class="r"><span title="${esc(title)}">${L(st.links?.plex, "Plex")}</span><span class="mono">${bits.join(" · ")}</span></div>`);
+  }
   if (m.sab) arrs.push(`<div class="r"><span>SABnzbd</span><span class="mono">${esc(m.sab.status)}${m.sab.items ? " · " + m.sab.items + " items · " + esc(m.sab.left) + " left" : ""}</span></div>`);
   if (m.abs_status) arrs.push(`<div class="r"><span>${L(st.links?.abs, "Audiobookshelf")}</span><span class="mono">${m.abs_status.online} online${m.abs_status.inbox != null ? " · " : ""}${m.abs_status.inbox ? `<span class="warn">${m.abs_status.inbox} in Libation Inbox</span>` : m.abs_status.inbox === 0 ? "inbox empty" : ""}</span></div>`);
   const lb = m.libation;

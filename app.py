@@ -342,6 +342,34 @@ def arr(name, ver):
     return res
 
 
+_PLEX_SLOW = {"t": 0, "data": {}}
+
+
+def plex_slow(t):
+    """Server name/version and library counts; these barely change, so refresh every 10 min."""
+    if time.time() - _PLEX_SLOW["t"] < 600:
+        return _PLEX_SLOW["data"]
+    data = {}
+    try:
+        info = suzy(t["port"], f'/api/v2?apikey={t["key"]}&cmd=get_server_info')["response"]["data"]
+        data["name"], data["version"] = info.get("pms_name"), info.get("pms_version")
+    except Exception:
+        pass
+    try:
+        libs = suzy(t["port"], f'/api/v2?apikey={t["key"]}&cmd=get_libraries')["response"]["data"]
+        counts = {}
+        for lb in libs:
+            kind = lb.get("section_type")
+            n = int(lb.get("child_count") if kind in ("show", "artist") and lb.get("child_count") else lb.get("count") or 0)
+            key = {"movie": "movies", "show": "episodes", "artist": "tracks"}.get(kind, kind)
+            counts[key] = counts.get(key, 0) + n
+        data["libraries"] = counts
+    except Exception:
+        pass
+    _PLEX_SLOW.update(t=time.time(), data=data)
+    return data
+
+
 def c_media():
     att, out = [], {"arrs": [], "streams": [], "sab": None, "abs": None, "abs_status": None, "libation": None, "errors": []}
     for name, ver in (("sonarr", "v3"), ("radarr", "v3"), ("lidarr", "v1"), ("prowlarr", "v1")):
@@ -368,8 +396,23 @@ def c_media():
                                    "decision": s.get("transcode_decision"), "quality": s.get("quality_profile"),
                                    "state": s.get("state"), "player": s.get("player")})
         out["bandwidth"] = d.get("total_bandwidth")
+        ps = {"transcode": int(d.get("stream_count_transcode") or 0),
+              "direct_stream": int(d.get("stream_count_direct_stream") or 0),
+              "direct_play": int(d.get("stream_count_direct_play") or 0),
+              "bandwidth": d.get("total_bandwidth"), "wan": d.get("wan_bandwidth")}
+        out["plex"] = ps
+        st = suzy(t["port"], f'/api/v2?apikey={t["key"]}&cmd=server_status')["response"]["data"]
+        ps["connected"] = bool(st.get("connected"))
+        if not ps["connected"]:
+            att.append(item("crit", "Plex unreachable from Tautulli (server_status connected = false)", "Plex",
+                            None, link("plex")))
+        lim = int(CFG.get("plex_transcode_warn", 0) or 0)
+        if lim and ps["transcode"] >= lim:
+            att.append(item("warn", f'Plex: {ps["transcode"]} transcodes at once', "Plex", None, link("tautulli")))
+        ps.update(plex_slow(t))
     except Exception as e:
         out["errors"].append(f"tautulli: {e}")
+        att.append(item("warn", f"Tautulli unreachable (Plex data stale): {e}", "Tautulli", None, link("tautulli")))
     try:
         s = CFG["sab"]
         q = suzy(s["port"], f'/api?mode=queue&output=json&apikey={s["key"]}')["queue"]
