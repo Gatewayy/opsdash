@@ -74,8 +74,11 @@ def latest_by(rows, key):
     return out
 
 
-def item(sev, text, source, since=None, link=None):
-    return {"sev": sev, "text": text, "source": source, "since": since, "link": link}
+def item(sev, text, source, since=None, link=None, host=None, tag=None):
+    """One Needs-attention row. `host` lets rows about a silent host fold into its DOWN row;
+    `tag` is "down" (a host stopped reporting) or "nodata" (a source went quiet), else None."""
+    return {"sev": sev, "text": text, "source": source, "since": since, "link": link,
+            "host": host, "tag": tag}
 
 
 def now_us():
@@ -92,6 +95,15 @@ def parse_ts(s):
     m = re.match(r"(.{19})(\.\d+)?([+-]\d\d:\d\d)$", s)
     frac = (m.group(2) or ".0")[:7]
     return datetime.fromisoformat(m.group(1) + frac + m.group(3)).timestamp()
+
+
+def alert_host(name):
+    """The host an O2 alert is about, from its name (suzy_cpu_hot, container_reporter_silent_vps)."""
+    alias = CFG.get("host_alias", {"vps": "iridium"})
+    for h in set(CFG.get("hosts", ["iridium", "osmium", "claude-box", "suzy", "mac"])) | set(alias):
+        if re.search(rf"(^|_){re.escape(h)}($|_)", name.lower()):
+            return alias.get(h, h)
+    return None
 
 
 # ---------------------------------------------------------------- collectors
@@ -111,7 +123,8 @@ def c_alerts():
             name = a["name"]
             crit = any(w in name for w in ("crit", "down", "offline", "silent", "hot"))
             firing.append(name)
-            att.append(item("crit" if crit else "warn", f"O2 alert {name}", "O2", ls, link("o2_alerts")))
+            att.append(item("crit" if crit else "warn", f"O2 alert {name}", "O2", ls, link("o2_alerts"),
+                            host=alert_host(name)))
     return {"total": len([a for a in lst if a.get("enabled")]), "firing": firing}, att
 
 
@@ -148,33 +161,117 @@ def c_hosts():
                "disk": disk.get(h), "age_s": age, "stale": stale, "sleepy": h in sleepy}
         rows.append(row)
         if stale and h not in sleepy:
-            att.append(item("crit", f"{label}: no metrics for {int((age or 3600) // 60)} min", "O2", seen.get(h)))
+            att.append(item("crit", f"{label} is down: no metrics for {int((age or 3600) // 60)} min", "O2",
+                            seen.get(h), host=label, tag="down"))
         for k, warn, crit in (("cpu", .85, .95), ("mem", .90, .95), ("disk", .85, .92)):
             v = row[k]
             if v is not None and v >= warn:
-                att.append(item("crit" if v >= crit else "warn", f"{label}: {k} {v * 100:.0f}%", "O2"))
+                att.append(item("crit" if v >= crit else "warn", f"{label}: {k} {v * 100:.0f}%", "O2", host=label))
     rows.sort(key=lambda r: order.index(r["host"]) if r["host"] in order else 99)
     sm = mounts.get("suzy", {})
     for mp in ("/mnt/disk1", "/mnt/disk2", "/mnt/disk3", "/mnt/cache"):
         v = sm.get(mp)
         if v is not None and v >= .85:
-            att.append(item("crit" if v >= .92 else "warn", f"Suzy {mp}: {v * 100:.0f}% full", "O2"))
+            att.append(item("crit" if v >= .92 else "warn", f"Suzy {mp}: {v * 100:.0f}% full", "O2", host="suzy"))
     return {"rows": rows, "suzy_mounts": sm}, att
 
 
+SUZY_EVERY = 300  # suzy-temps.sh cron interval (writes suzy_temps and suzy_disks)
+DISK_WARN_C, DISK_CRIT_C = 55, 60
+NVME_WEAR_WARN = 90  # bay turns amber; Needs attention only from NVME_WEAR_ATTN
+NVME_WEAR_ATTN = 95
+BAY_ORDER = ["parity", "parity2"] + [f"disk{i}" for i in range(1, 29)] + ["cache", "cache2", "cache3", "cache4"]
+
+
+def bay_state(d):
+    """A drive bay's light, after Vantage's NAS bays (MIT, (c) 2026 levi-xy): failing first,
+    then warn, then healthy; unknown when there is no SMART data. Reasons say why."""
+    crit, warn = [], []
+    g = lambda k: d.get(k) or 0
+    if d.get("status") and d["status"] != "DISK_OK":
+        crit.append(f'Unraid {d["status"].replace("DISK_", "").lower()}')
+    if g("pending"):
+        crit.append(f'{g("pending")} pending')
+    if g("uncorrectable"):
+        crit.append(f'{g("uncorrectable")} uncorrectable')
+    if d.get("failed_attrs"):
+        crit.append(f'SMART failing: {d["failed_attrs"]}')
+    if g("nvme_crit_warning"):
+        crit.append(f'NVMe critical warning 0x{g("nvme_crit_warning"):02x}')
+    if g("nvme_media_errors"):
+        crit.append(f'{g("nvme_media_errors")} media errors')
+    if d.get("nvme_spare_pct") is not None and d["nvme_spare_pct"] <= 10:
+        crit.append(f'spare {d["nvme_spare_pct"]}%')
+    used = d.get("nvme_used_pct")
+    if used is not None and used >= 100:
+        crit.append(f"{used}% worn")
+    elif used is not None and used >= NVME_WEAR_WARN:
+        warn.append(f"{used}% worn")
+    if g("errors"):
+        warn.append(f'{g("errors")} read errors')
+    if g("reallocated"):
+        warn.append(f'{g("reallocated")} reallocated')
+    if g("crc"):
+        warn.append(f'{g("crc")} CRC errors (cable?)')
+    t = d.get("temp")
+    if t is not None and t >= DISK_CRIT_C:
+        crit.append(f"{t * 9 / 5 + 32:.0f} °F")
+    elif t is not None and t >= DISK_WARN_C:
+        warn.append(f"{t * 9 / 5 + 32:.0f} °F")
+    if crit:
+        state = "failing"
+    elif warn:
+        state = "warn"
+    elif d.get("smart_age_s") is None:
+        state = "unknown"
+    else:
+        state = "healthy"
+    return state, crit, warn
+
+
 def c_suzy():
-    temps = latest_by(o2("SELECT * FROM \"suzy_temps\" ORDER BY _timestamp DESC", 5, size=200), "sensor")
+    temps = latest_by(o2("SELECT * FROM \"suzy_temps\" ORDER BY _timestamp DESC", 10, size=200), "sensor")
     t = {k: v.get("value") for k, v in temps.items()}
     att = []
     pkg = t.get("CPU Temp")
     if pkg is not None and pkg >= 85:
-        att.append(item("crit" if pkg >= 95 else "warn", f"Suzy CPU {pkg * 9 / 5 + 32:.0f} °F", "O2"))
+        att.append(item("crit" if pkg >= 95 else "warn", f"Suzy CPU {pkg * 9 / 5 + 32:.0f} °F", "O2", host="suzy"))
     disks = {k: v.get("value") for k, v in temps.items() if v.get("kind") == "disk"}
-    for d, v in disks.items():
-        if v is not None and v >= 55:
-            att.append(item("crit" if v >= 60 else "warn", f"Suzy {d} {v * 9 / 5 + 32:.0f} °F", "O2"))
     fans = {k: v.get("value") for k, v in temps.items() if v.get("kind") == "fan"}
-    return {"cpu_temp": pkg, "mb_temp": t.get("MB Temp"), "disk_temps": disks, "fans": fans}, att
+
+    rows = latest_by(o2("SELECT * FROM \"suzy_disks\" ORDER BY _timestamp DESC", 15, size=100), "slot")
+    grew = SLOW["data"].get("realloc_growth") or {}
+    bays = []
+    for slot, d in rows.items():
+        state, crit, warn = bay_state(d)
+        size_tb = (d.get("size_kib") or 0) * 1024 / 1e12
+        bays.append({"slot": slot, "state": state, "why": crit + warn, "temp": d.get("temp"),
+                     "spundown": bool(d.get("spundown")), "size_tb": size_tb, "model": d.get("model"),
+                     "nvme": d.get("nvme_used_pct") is not None, "power_on_h": d.get("power_on_h"),
+                     "smart_age_s": d.get("smart_age_s")})
+        # failing reasons other than heat (heat is reported from suzy_temps below; don't say it twice)
+        hard = [w for w in crit if "°F" not in w]
+        if hard:
+            att.append(item("crit", f'Suzy {slot}: {", ".join(hard)}', "SMART", d["_timestamp"], host="suzy"))
+        used = d.get("nvme_used_pct")
+        if used is not None and NVME_WEAR_ATTN <= used < 100:
+            att.append(item("warn", f"Suzy {slot}: NVMe {used}% worn, plan the replacement", "SMART", host="suzy"))
+        if grew.get(slot):
+            att.append(item("warn", f'Suzy {slot}: reallocated sectors +{grew[slot]} in 24 h '
+                                    f'(now {d.get("reallocated")})', "SMART", host="suzy"))
+        if g_err := (d.get("errors") or 0):
+            att.append(item("warn", f"Suzy {slot}: {g_err} read errors (Unraid)", "Unraid", host="suzy"))
+    bays.sort(key=lambda b: BAY_ORDER.index(b["slot"]) if b["slot"] in BAY_ORDER else 99)
+    for d, v in disks.items():
+        if v is not None and v >= DISK_WARN_C:
+            att.append(item("crit" if v >= DISK_CRIT_C else "warn", f"Suzy {d} {v * 9 / 5 + 32:.0f} °F", "O2",
+                            host="suzy"))
+    newest = max([r["_timestamp"] for r in list(rows.values()) + list(temps.values())] or [0]) / 1e6
+    if not rows:
+        att.append(item("warn", "Suzy: no disk report for 15 min (suzy-temps.sh cron)", "O2", host="suzy",
+                        tag="nodata"))
+    return {"cpu_temp": pkg, "mb_temp": t.get("MB Temp"), "disk_temps": disks, "fans": fans, "bays": bays,
+            "_asof": newest or None, "_every": SUZY_EVERY}, att
 
 
 def c_containers():
@@ -187,7 +284,8 @@ def c_containers():
     running = sum(1 for r in cur if r.get("state") == "running")
     down = [r for r in cur if r.get("down")]
     att = [item("crit", f'{alias.get(r["host"], r["host"])}: container {r["container"]} '
-                        f'{r.get("status") or r.get("state")}', "O2", r["_timestamp"]) for r in down]
+                        f'{r.get("status") or r.get("state")}', "O2", r["_timestamp"],
+                host=alias.get(r["host"], r["host"])) for r in down]
     top = o2("SELECT container_name, host_name, avg(value) AS cpu FROM \"container_cpu_utilization\" "
              "GROUP BY container_name, host_name ORDER BY cpu DESC LIMIT 6", 3, "metrics")
     names = "','".join(t["container_name"].replace("'", "") for t in top)
@@ -209,7 +307,8 @@ def c_containers():
 def c_unifi():
     rows = o2("SELECT * FROM \"unifi_state\" ORDER BY _timestamp DESC", 4, size=400)
     if not rows:
-        return {"stale": True}, [item("crit", "UniFi: no state scrape for 4 min", "O2", None, link("unifi"))]
+        return {"stale": True}, [item("crit", "UniFi: no state scrape for 4 min", "O2", None, link("unifi"),
+                                      host="suzy", tag="nodata")]
     ts = max(r["_timestamp"] for r in rows)
     cur = [r for r in rows if r["_timestamp"] == ts]
     devs = [r for r in cur if r.get("kind") == "device"]
@@ -263,7 +362,7 @@ def c_home():
     att = []
     wx = w[0] if w else None
     if not wx:
-        att.append(item("warn", "Tempest: no observation for 15 min", "O2", None, link("weather")))
+        att.append(item("warn", "Tempest: no observation for 15 min", "O2", None, link("weather"), tag="nodata"))
     panels = sorted(({"name": p.get("panel"), "pct": p.get("percent"), "min": p.get("minutes_since_ping"),
                       "v": p.get("voltage")} for p in t.values()), key=lambda p: p["name"] or "")
     keys = ("temp", "feels", "rh", "wind", "gust", "dir", "baro", "baro_trend", "rain_day", "battery",
@@ -309,12 +408,12 @@ def c_irc():
     att = []
     i = ircd[0] if ircd else None
     if not i:
-        att.append(item("crit", "Osmium: no ircd stats for 5 min", "O2"))
+        att.append(item("crit", "Osmium: no ircd stats for 5 min", "O2", host="osmium", tag="nodata"))
     else:
         if not i.get("ircd_running"):
-            att.append(item("crit", "Osmium: ircd not running", "O2", i["_timestamp"]))
+            att.append(item("crit", "Osmium: ircd not running", "O2", i["_timestamp"], host="osmium"))
         elif not i.get("uplink_up"):
-            att.append(item("crit", "Osmium: no uplink to AfterNET hub", "O2", i["_timestamp"]))
+            att.append(item("crit", "Osmium: no uplink to AfterNET hub", "O2", i["_timestamp"], host="osmium"))
     summ = latest_by([z for z in znc if z.get("kind") == "summary"], "kind").get("summary")
     nets = latest_by([z for z in znc if z.get("kind") == "network"], "network")
     keep = ("clients_tls", "clients_plain", "clients_local_sockets", "uplink_up", "uplink_rtt_ms",
@@ -387,7 +486,7 @@ def c_media():
                                 None, link(name)))
         except Exception as e:
             out["errors"].append(f"{name}: {e}")
-            att.append(item("warn", f"{name.title()} unreachable: {e}", "opsdash"))
+            att.append(item("warn", f"{name.title()} unreachable: {e}", "opsdash", host="suzy"))
     try:
         t = CFG["tautulli"]
         d = suzy(t["port"], f'/api/v2?apikey={t["key"]}&cmd=get_activity')["response"]["data"]
@@ -412,7 +511,8 @@ def c_media():
         ps.update(plex_slow(t))
     except Exception as e:
         out["errors"].append(f"tautulli: {e}")
-        att.append(item("warn", f"Tautulli unreachable (Plex data stale): {e}", "Tautulli", None, link("tautulli")))
+        att.append(item("warn", f"Tautulli unreachable (Plex data stale): {e}", "Tautulli", None, link("tautulli"),
+                        host="suzy"))
     try:
         s = CFG["sab"]
         q = suzy(s["port"], f'/api?mode=queue&output=json&apikey={s["key"]}')["queue"]
@@ -442,13 +542,14 @@ def c_media():
             out["abs_status"]["inbox"] = r.get("total")
     except Exception as e:
         out["errors"].append(f"audiobookshelf: {e}")
-        att.append(item("warn", f"Audiobookshelf unreachable: {e}", "Audiobookshelf", None, link("abs")))
+        att.append(item("warn", f"Audiobookshelf unreachable: {e}", "Audiobookshelf", None, link("abs"), host="suzy"))
     try:
         r = o2('SELECT * FROM "libation" ORDER BY _timestamp DESC', 120, size=1)
         lib = r[0] if r else None
         out["libation"] = lib
         if not lib:
-            att.append(item("warn", "Libation watcher silent for 2 h (no rows in O2 `libation`)", "Libation"))
+            att.append(item("warn", "Libation watcher silent for 2 h (no rows in O2 `libation`)", "Libation",
+                            host="suzy", tag="nodata"))
         else:
             truthy = lambda v: v in (True, "true", 1, "1")
             if truthy(lib.get("failing")):
@@ -484,6 +585,13 @@ def refresh_slow():
         data["www_drops_24h"] = r[0]["d"] if r else None
     except Exception as e:
         data["www_drops_error"] = str(e)
+    try:
+        # a standing reallocated count is shown on the bay; only growth goes to Needs attention
+        data["realloc_growth"] = {r["slot"]: int(r["d"]) for r in o2(
+            "SELECT slot, max(reallocated) - min(reallocated) AS d FROM \"suzy_disks\" "
+            "WHERE reallocated IS NOT NULL GROUP BY slot", 1440) if r.get("d")}
+    except Exception as e:
+        data["realloc_error"] = str(e)
     SLOW["data"] = data
     SLOW["at"] = time.time()
 
@@ -491,6 +599,55 @@ def refresh_slow():
 COLLECTORS = {"alerts": c_alerts, "hosts": c_hosts, "suzy": c_suzy, "containers": c_containers,
               "unifi": c_unifi, "sites": c_sites, "home": c_home, "gotify": c_gotify, "media": c_media,
               "irc": c_irc}
+
+
+# Freshness, problem folding and first-seen times follow Vantage (github.com/levi-xy/vantage,
+# MIT, (c) 2026 levi-xy): a value is fresh while it is younger than 2 x its interval + 30 s;
+# past that the tile shows it "as of" its time with threshold colours turned neutral.
+FRESH_GRACE = 30
+LAST = {}        # collector -> {"data": tile data, "ok": epoch s of its last success}
+FIRST_SEEN = {}  # attention key -> epoch us when opsdash first saw it
+
+
+def freshness(name, now):
+    prev = LAST.get(name)
+    if not prev:
+        return {"state": "missing"}
+    d = prev["data"] if isinstance(prev["data"], dict) else {}
+    if now - prev["ok"] > 2 * FAST_EVERY + FRESH_GRACE:  # the collector itself keeps failing
+        return {"state": "stale", "asof": prev["ok"]}
+    src, every = d.get("_asof"), d.get("_every")
+    if src and every and now - src > 2 * every + FRESH_GRACE:  # it works, but its source went quiet
+        return {"state": "stale", "asof": src}
+    return {"state": "fresh", "asof": src or prev["ok"]}
+
+
+def fold(att):
+    """Rows about a host that is down join that host's DOWN row: one problem, not five."""
+    down = {a["host"] for a in att if a.get("tag") == "down" and a.get("host")}
+    out, folded = [], {}
+    for a in att:
+        if a.get("host") in down and a.get("tag") != "down":
+            folded.setdefault(a["host"], []).append(a["text"])
+        else:
+            out.append(a)
+    for a in out:
+        if a.get("tag") == "down" and folded.get(a["host"]):
+            a["folded"] = folded[a["host"]]
+    return out
+
+
+def stamp(att):
+    """Give rows without a start time the time opsdash first saw them (numbers in the text
+    don't make it a new problem: 'cpu 87%' and 'cpu 91%' are the same one)."""
+    global FIRST_SEEN
+    now, seen = now_us(), {}
+    for a in att:
+        k = (a["source"], re.sub(r"\d+(\.\d+)?", "#", a["text"]))
+        seen[k] = FIRST_SEEN.get(k, now)
+        if not a.get("since"):
+            a["since"], a["since_seen"] = seen[k], True
+    FIRST_SEEN = seen
 
 
 def refresh():
@@ -506,16 +663,25 @@ def refresh():
             name = futs[f]
             try:
                 tiles[name], a = f.result()
+                LAST[name] = {"data": tiles[name], "ok": time.time()}
                 att.extend(a)
             except Exception as e:
                 errors[name] = f"{type(e).__name__}: {e}"
-                att.append(item("warn", f"opsdash collector '{name}' failed: {e}", "opsdash"))
+                prev = LAST.get(name)
+                if prev:  # keep showing the last good data; freshness() marks it once it is old
+                    tiles[name] = prev["data"]
+                note = " (tile shows its last good data)" if prev else ""
+                att.append(item("warn", f"opsdash collector '{name}' failed: {e}{note}", "opsdash", tag="nodata"))
     tiles["unifi"] = dict(tiles.get("unifi") or {}, spark=SLOW["data"].get("wan_spark"),
                           drops24=SLOW["data"].get("www_drops_24h"))
+    now = time.time()
+    fresh = {name: freshness(name, now) for name in COLLECTORS}
+    att = fold(att)
+    stamp(att)
     rank = {"crit": 0, "warn": 1}
-    att.sort(key=lambda x: (rank.get(x["sev"], 2), -(x.get("since") or 0)))
+    att.sort(key=lambda x: (rank.get(x["sev"], 2), x.get("since") or float("inf"), x["text"]))
     with LOCK:
-        STATE.update(generated=int(time.time()), tiles=tiles, attention=att, errors=errors,
+        STATE.update(generated=int(now), tiles=tiles, attention=att, errors=errors, fresh=fresh,
                      links=CFG.get("links", {}), refresh=FAST_EVERY)
 
 

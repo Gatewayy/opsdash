@@ -8,6 +8,11 @@ const gb = (b) => (b == null ? "—" : b >= 1e9 ? (b / 1e9).toFixed(1) + " G" : 
 const dur = (s) => { if (s == null) return "—"; s = Math.max(0, s); if (s < 90) return Math.round(s) + " s"; if (s < 5400) return Math.round(s / 60) + " min"; if (s < 172800) return Math.round(s / 3600) + " h"; return (s / 86400).toFixed(1) + " d"; };
 const ago = (us) => (us ? dur(Date.now() / 1000 - us / 1e6) : "");
 const L = (url, html) => (url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${html}</a>` : html);
+// "17:05", or "Dec 19 17:05" when it isn't today
+const clock = (sec) => {
+  const d = new Date(sec * 1000), t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? t : d.toLocaleDateString([], { month: "short", day: "numeric" }) + " " + t;
+};
 
 // ---- theme: auto / dark / light, remembered per browser
 const THEMES = ["auto", "dark", "light"];
@@ -40,8 +45,18 @@ function renderAttention(st) {
   pills.push(`<span class="pill">${kuma} monitors · ${alerts} alerts armed</span>`);
   $("pills").innerHTML = pills.join("");
   $("attention").classList.toggle("hot", crit > 0);
+  // DOWN = a host stopped reporting (its other rows are folded into it); NO DATA = a source went
+  // quiet, which is not the same as it reporting a problem. Oldest first: the long-running one leads.
+  const tag = (x) => (x.tag === "down" ? "DOWN" : x.tag === "nodata" ? "NO DATA" : x.sev.toUpperCase());
+  const since = (x) => {
+    if (!x.since) return "";
+    const s = x.since / 1e6;
+    return `<span title="${x.since_seen ? "first seen by opsdash (it may have started earlier)" : "when the source says it started"}">${x.since_seen ? "seen" : "since"} ${clock(s)} · ${dur(Date.now() / 1000 - s)}</span>`;
+  };
+  const folded = (x) => (x.folded?.length
+    ? `<div class="mono dim folded">+ ${x.folded.length} related: ${x.folded.map(esc).join(" · ")}</div>` : "");
   $("att-list").innerHTML = a.length
-    ? `<div class="list">${a.map((x) => `<div class="r att ${x.sev}"><span class="txt"><b class="${x.sev}">${x.sev.toUpperCase()}</b>${L(x.link, esc(x.text))}</span><span class="mono">${ago(x.since)}</span></div>`).join("")}</div>`
+    ? `<div class="list">${a.map((x) => `<div class="r att ${x.sev}"><span class="txt"><b class="${x.sev}">${tag(x)}</b>${L(x.link, esc(x.text))}${folded(x)}</span><span class="mono">${since(x)}</span></div>`).join("")}</div>`
     : `<div class="allgood">Nothing needs you. All checks normal.</div>`;
 }
 
@@ -78,7 +93,6 @@ function renderSuzy(st) {
   const s = st.tiles.suzy || {}, m = st.tiles.hosts?.suzy_mounts || {};
   const t = s.cpu_temp;
   $("suzy-sub").innerHTML = h.stale ? `<span class="crit">no data</span>` : `<span class="ok">reporting</span>`;
-  const dt = s.disk_temps || {};
   $("suzy").innerHTML = `
     <div class="big">
       <div><div class="mono dim">CPU</div><div class="v ${sevOf(h.cpu, .85, .95)}">${pct(h.cpu)}</div></div>
@@ -89,7 +103,47 @@ function renderSuzy(st) {
       ${["disk1", "disk2", "disk3"].map((d) => bar(d, m["/mnt/" + d])).join("")}
       ${bar("cache", m["/mnt/cache"])}
     </div>
-    <div class="mono dim">disk °F ${["parity", "disk1", "disk2", "disk3", "cache", "cache2"].filter((k) => dt[k] != null).map((k) => `${k} <span class="${dt[k] >= 60 ? "crit" : dt[k] >= 55 ? "warn" : ""}">${Math.round(dt[k] * 9 / 5 + 32)}</span>`).join(" · ")}</div>`;
+    ${bays(s.bays || [])}`;
+}
+
+// Drive bays, after Vantage's NAS bays (MIT, (c) 2026 levi-xy). Light: grey healthy, amber
+// warn, red failing, hollow unknown (no SMART data); a spun-down drive is dimmed.
+function bays(list) {
+  if (!list.length) return `<div class="mono dim">no disk report</div>`;
+  const F = (c) => Math.round(c * 9 / 5 + 32);
+  const size = (tb) => (tb >= 1 ? Math.round(tb) + " TB" : Math.round(tb * 1000) + " GB");
+  const sev = { failing: "crit", warn: "warn" };
+  const trays = list.map((b) => {
+    const tip = [b.slot, (b.model || "").replace(/_/g, " "), size(b.size_tb),
+      b.power_on_h ? (b.power_on_h / 8766).toFixed(1) + " y powered on" : "",
+      b.smart_age_s != null ? `SMART read ${dur(b.smart_age_s)} ago` : "no SMART data",
+      ...(b.why || [])].filter(Boolean).join("\n");
+    const temp = b.spundown ? "asleep" : b.temp == null ? "—" : F(b.temp) + "°F";
+    const tcls = b.temp >= 60 ? "crit" : b.temp >= 55 ? "warn" : "dim";
+    return `<div class="bay ${b.state}${b.nvme ? " nvme" : ""}${b.spundown ? " sleep" : ""}" title="${esc(tip)}" role="img" aria-label="${esc(b.slot)}: ${esc(b.state)}${b.why?.length ? ", " + esc(b.why.join(", ")) : ""}">
+      <div class="tray"><i class="led"></i><span class="slits"></span><span class="handle"></span></div>
+      <div class="bl">${esc(b.slot)}</div><div class="bl dim">${size(b.size_tb)}</div><div class="bl ${b.spundown ? "dim" : tcls}">${temp}</div></div>`;
+  }).join("");
+  const notes = list.filter((b) => b.why?.length)
+    .map((b) => `<span class="${sev[b.state] || ""}">${esc(b.slot)} ${esc(b.why.join(", "))}</span>`);
+  return `<div class="bays">${trays}</div><div class="mono dim">${notes.length ? notes.join(" · ") : "all disks healthy"}</div>`;
+}
+
+// Freshness, after Vantage (MIT): a tile older than 2 x its interval + 30 s says "as of" its
+// time and turns its amber/red neutral, so an old warning is never mistaken for a current one.
+const TILE_SOURCES = { suzy: ["suzy", "hosts"], hosts: ["hosts"], unifi: ["unifi"], media: ["media"],
+  sites: ["sites"], ctr: ["containers"], home: ["home"], irc: ["irc"], push: ["gotify"] };
+function applyFreshness(st, pageAge) {
+  const pageStale = st && pageAge > 2 * (st.refresh || 60) + 30;
+  for (const [id, srcs] of Object.entries(TILE_SOURCES)) {
+    const tile = $(id)?.closest(".tile"), sub = $(id + "-sub");
+    if (!tile) continue;
+    const old = srcs.map((s) => st?.fresh?.[s]).filter((f) => f && f.state === "stale");
+    const asof = pageStale ? st.generated : old.length ? Math.min(...old.map((f) => f.asof)) : null;
+    tile.classList.toggle("stale", asof != null);
+    sub?.querySelector(".asof")?.remove();
+    if (asof != null && sub) sub.insertAdjacentHTML("afterbegin", `<span class="asof" title="no fresh data since then">as of ${clock(asof)} · </span>`);
+  }
 }
 
 function renderHosts(st) {
@@ -208,13 +262,14 @@ function renderHome(st) {
     </div>`;
 }
 
-let last = 0;
+let last = 0, lastSt = null;
 async function tick() {
   try {
     const r = await fetch("/api/state", { cache: "no-store", credentials: "same-origin" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     const st = await r.json();
     last = st.generated;
+    lastSt = st;
     // one broken tile must not blank the rest
     const failed = [];
     for (const fn of [renderAttention, renderSuzy, renderHosts, renderUnifi, renderMedia, renderSites,
@@ -226,6 +281,7 @@ async function tick() {
     $("pills").innerHTML = `<span class="pill crit">dashboard backend unreachable: ${esc(e.message)}</span>`;
   }
   const age = last ? Date.now() / 1000 - last : null;
+  try { applyFreshness(lastSt, age); } catch (e) { console.error("applyFreshness", e); }
   $("refreshed").innerHTML = last ? `updated ${new Date(last * 1000).toLocaleTimeString()}${age > 120 ? ` <span class="crit">(${dur(age)} old)</span>` : ""}` : "loading…";
 }
 tick();
