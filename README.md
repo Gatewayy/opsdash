@@ -15,6 +15,9 @@ Audiobookshelf APIs — caches one JSON snapshot every 30 s and serves it with a
   "as of HH:MM" and its amber/red turn grey.
 - Suzy's drive bays: one tray per disk with a status light from Unraid's slot state and its
   cached SMART data (stream `suzy_disks`, written by the Suzy temps cron; never wakes a disk).
+- UniFi switch front panels from UnPoller's per-port metrics: link speed per port, the wired
+  clients on it, amber for errors in 24 h or ≥ 80 % of link speed.
+- With `kuma_push` set, every refresh pushes a heartbeat to an Uptime Kuma push monitor.
 - Light/dark/auto theme, responsive from phone to desktop.
 - Parts adapted from [Vantage](https://github.com/levi-xy/vantage) (MIT); see NOTICE.
 - Endpoints: `/` (page), `/api/state` (JSON), `/healthz`.

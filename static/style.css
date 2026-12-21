@@ -91,6 +91,27 @@ svg.spark polyline { fill: none; stroke: var(--fill); stroke-width: 1.5; }
 .bay.unknown .led { background: transparent; border: 1px solid var(--fill); }
 .bay.sleep .tray { opacity: .55; }
 .bl { font: 10px/12px "JetBrains Mono", ui-monospace, Menlo, monospace; text-align: center; white-space: nowrap; }
+/* switch front panels (after Vantage's switch panel, MIT) */
+.sw { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+.plate { display: flex; gap: 12px; width: max-content; max-width: 100%; overflow-x: auto; padding: 8px;
+  border: 1px solid var(--line); border-radius: 4px; background: var(--bg); }
+.pblock { display: grid; grid-template-rows: repeat(2, 30px); grid-auto-columns: 34px; gap: 4px; }
+.pblock.sfp { padding-left: 12px; border-left: 1px solid var(--line); grid-auto-columns: 40px; }
+.port { position: relative; display: flex; flex-direction: column; justify-content: space-between; padding: 2px 4px;
+  border: 1px solid var(--line); border-radius: 3px; background: var(--tile);
+  font: 9px/1 "JetBrains Mono", ui-monospace, Menlo, monospace; color: var(--dim); }
+.port b { font-weight: 400; }
+.port span { align-self: flex-end; font-size: 10px; }
+.port.up { background: var(--bar); border-color: var(--fill); color: var(--text); }
+.port.up span { color: var(--muted); }
+.port i { position: absolute; top: 3px; right: 3px; width: 5px; height: 5px; border-radius: 50%; }
+.port.up i { background: var(--fill); }
+.port.warn { border-color: var(--warn); }
+.port.warn i { background: var(--warn); box-shadow: 0 0 4px var(--warn); }
+.plegend { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.plegend b { font-weight: 600; color: var(--muted); }
+.tile.stale .port.warn { border-color: var(--fill); }
+.tile.stale .port i { background: var(--fill); box-shadow: none; }
 /* freshness: an old value keeps its number but loses its alarm colour */
 .tile.stale { border-style: dashed; }
 .tile.stale .warn, .tile.stale .crit, .tile.stale td.n.warn, .tile.stale td.n.crit { color: var(--dim); }

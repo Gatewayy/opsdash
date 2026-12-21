@@ -4,6 +4,9 @@ Copyright (c) 2026 Brett (gatewayy)
 Parts of opsdash are adapted from Vantage (https://github.com/levi-xy/vantage),
 reimplemented in Python and plain JavaScript:
 
+- switch front panels: copper ports in blocks of 8, odd numbers on the bottom row, the
+  SFP+/combo uplink in its own block (frontend/src/cards/switch-panel/panel.ts)
+- an outside heartbeat so the dashboard itself is watched (Vantage's /healthz idea)
 - drive-bay states and tray drawing (frontend/src/pages/maps/smartDisks.ts, NasBays.tsx)
 - per-source freshness: fresh while younger than 2 x interval + 30 s, stale values shown
   "as of" their time with threshold colours neutralised (frontend/src/cards/metrics/freshness.ts)

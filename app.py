@@ -326,7 +326,13 @@ def c_unifi():
         return r[0]["value"] if r else None
     gw = next((d for d in devs if d.get("type") == "udm" and not d.get("uplink_parent")), None)
     www = health.get("www") or {}
-    return {"rx": last("unpoller_device_wan_receive_rate_bytes"),
+    try:
+        switches, patt = unifi_ports({d["name"]: d for d in devs if d.get("type") == "usw"})
+        att.extend(patt)
+    except Exception as e:
+        switches = {"error": str(e)}
+    return {"switches": switches, "_asof": ts / 1e6, "_every": 60,
+            "rx": last("unpoller_device_wan_receive_rate_bytes"),
             "tx": last("unpoller_device_wan_transmit_rate_bytes"),
             "isp": (health.get("wan") or {}).get("isp_name"),
             "latency": www.get("latency"), "drops": www.get("drops"),
@@ -337,6 +343,53 @@ def c_unifi():
                          "uplink": d.get("uplink_type"), "temp": d.get("cpu_temp"),
                          "upgradable": d.get("upgradable")}
                         for d in sorted(devs, key=lambda d: (d.get("type") != "udm", d["name"]))]}, att
+
+
+# Switch front panels, after Vantage's switch panel (MIT, (c) 2026 levi-xy). UnPoller only
+# exports ports that have link, so a port missing from a switch's newest scrape is down.
+# model -> (copper ports, combo/SFP+ uplink ports)
+PORT_LAYOUT = {"USWED36": (8, [9])}  # USW Flex 2.5G 8: 8 x 2.5GbE + 10G SFP+/RJ45 combo
+PORT_UTIL_WARN = 0.8
+
+
+def unifi_ports(sw_devs):
+    def newest(metric, cols="name, port_num, value"):
+        rows = o2(f'SELECT {cols}, _timestamp FROM "{metric}" ORDER BY _timestamp DESC', 3, "metrics", size=500)
+        top = {}
+        for r in rows:
+            top[r["name"]] = max(top.get(r["name"], 0), r["_timestamp"])
+        return {(r["name"], int(r["port_num"])): r for r in rows if r["_timestamp"] == top.get(r["name"])}
+    speed = newest("unpoller_device_port_port_speed_bps")
+    rx = newest("unpoller_device_port_receive_rate_bytes")
+    tx = newest("unpoller_device_port_transmit_rate_bytes")
+    cl = o2("SELECT name, sw_name, sw_port, _timestamp FROM \"unpoller_client_uptime_seconds\" "
+            "WHERE wired = 'true' ORDER BY _timestamp DESC", 3, "metrics", size=500)
+    cl_ts = max([c["_timestamp"] for c in cl] or [0])
+    clients = {}
+    for c in cl:
+        if c["_timestamp"] == cl_ts and c.get("sw_port"):
+            clients.setdefault((c["sw_name"], int(c["sw_port"])), set()).add(c["name"])
+    errs = SLOW["data"].get("port_errors") or {}
+    out, att = {}, []
+    for name, d in sorted(sw_devs.items()):
+        seen = sorted(p for (n, p) in speed if n == name)
+        copper, combo = PORT_LAYOUT.get(d.get("model"), (max(seen or [0]), []))
+        ports = []
+        for p in list(range(1, copper + 1)) + combo:
+            s = speed.get((name, p))
+            r_, t_ = (rx.get((name, p)) or {}).get("value"), (tx.get((name, p)) or {}).get("value")
+            util = ((r_ or 0) + (t_ or 0)) * 8 / s["value"] if s and s["value"] else None
+            e = errs.get(f"{name}|{p}") or 0
+            names = sorted(clients.get((name, p), ()))
+            ports.append({"n": p, "up": bool(s), "speed": s and s["value"], "rx": r_, "tx": t_, "util": util,
+                          "err24": e, "combo": p in combo, "clients": names})
+            if e:
+                att.append(item("warn", f"UniFi {name} port {p}: {e} errors in 24 h", "UniFi", link=link("unifi")))
+            if util is not None and util >= PORT_UTIL_WARN:
+                att.append(item("warn", f"UniFi {name} port {p}: {util * 100:.0f}% of link speed", "UniFi",
+                                link=link("unifi")))
+        out[name] = {"model": d.get("model"), "ports": ports}
+    return out, att
 
 
 def c_sites():
@@ -592,6 +645,17 @@ def refresh_slow():
             "WHERE reallocated IS NOT NULL GROUP BY slot", 1440) if r.get("d")}
     except Exception as e:
         data["realloc_error"] = str(e)
+    try:
+        # switch port rx + tx errors gained in 24 h (counters reset on a switch reboot; max - min still >= 0)
+        errs = {}
+        for m in ("unpoller_device_port_receive_errors_total", "unpoller_device_port_transmit_errors_total"):
+            for r in o2(f"SELECT name, port_num, max(value) - min(value) AS d FROM \"{m}\" GROUP BY name, port_num",
+                        1440, "metrics", size=500):
+                k = f'{r["name"]}|{r["port_num"]}'
+                errs[k] = errs.get(k, 0) + int(r.get("d") or 0)
+        data["port_errors"] = {k: v for k, v in errs.items() if v}
+    except Exception as e:
+        data["port_errors_error"] = str(e)
     SLOW["data"] = data
     SLOW["at"] = time.time()
 
@@ -683,6 +747,24 @@ def refresh():
     with LOCK:
         STATE.update(generated=int(now), tiles=tiles, attention=att, errors=errors, fresh=fresh,
                      links=CFG.get("links", {}), refresh=FAST_EVERY)
+    heartbeat(att, errors)
+
+
+def heartbeat(att, errors):
+    """Tell Uptime Kuma (push monitor 'opsdash heartbeat') this refresh finished, so a stuck or
+    stopped opsdash is noticed from outside (Vantage's /healthz idea, without an Access token)."""
+    url = CFG.get("kuma_push")
+    if not url:
+        return
+    crit = sum(1 for a in att if a["sev"] == "crit")
+    msg = f"{len(COLLECTORS) - len(errors)}/{len(COLLECTORS)} collectors ok, {crit} critical, {len(att)} items"
+    # every collector failing means the page shows nothing current: report that as down
+    status = "down" if len(errors) == len(COLLECTORS) else "up"
+    try:
+        q = urllib.parse.urlencode({"status": status, "msg": msg})
+        urllib.request.urlopen(urllib.request.Request(f"{url}?{q}", headers={"User-Agent": UA}), timeout=10).read()
+    except Exception as e:
+        print(f"kuma push failed: {e}", flush=True)
 
 
 def loop():

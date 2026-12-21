@@ -174,7 +174,33 @@ function renderUnifi(st) {
     </div>
     ${spark(u.spark)}
     <div class="list">${(u.devices || []).map((d) => `<div class="r"><span class="${d.state === 1 ? "" : "crit"}">${esc(d.name)}</span><span class="mono">${d.state === 1 ? "online" : "state " + esc(d.state)} · ${d.clients ?? 0} clients${d.signal != null ? " · " + d.signal + " dBm" : ""}${d.upgradable ? ' · <span class="warn">update</span>' : ""}</span></div>`).join("")}</div>
-    <div class="mono dim">${u.clients ?? 0} clients · <span class="${u.drops24 > 0 ? "warn" : ""}">${u.drops24 == null ? "—" : u.drops24} internet drops in 24 h</span></div>`;
+    <div class="mono dim">${u.clients ?? 0} clients · <span class="${u.drops24 > 0 ? "warn" : ""}">${u.drops24 == null ? "—" : u.drops24} internet drops in 24 h</span></div>
+    ${Object.entries(u.switches || {}).filter(([, s]) => s && s.ports).map(([n, s]) => faceplate(n, s, st.links?.unifi)).join("")}`;
+}
+
+// Switch front panels, after Vantage's switch panel (MIT, (c) 2026 levi-xy): copper ports in
+// blocks of 8, odd numbers on the bottom row and even on top; the combo/SFP+ uplink in its own
+// block. Lit = link (speed inside), dark = no link, amber = errors in 24 h or >= 80 % of link speed.
+const spd = (b) => (b == null ? "" : b >= 1e9 ? String(+(b / 1e9).toFixed(1)) + "G" : Math.round(b / 1e6) + "M");
+function faceplate(name, sw, href) {
+  const ports = sw.ports || [];
+  const cell = (p, j) => {
+    const warn = p.err24 > 0 || (p.util ?? 0) >= 0.8;
+    const who = p.clients?.length ? p.clients.join(", ") : p.up ? "UniFi link (switch, AP or gateway)" : "";
+    const tip = [`Port ${p.n}${p.combo ? " · 10G combo uplink" : ""}`, p.up ? `${spd(p.speed)}b/s link` : "no link",
+      p.up ? `↓ ${mbps(p.rx)} ↑ ${mbps(p.tx)} Mb/s` : "", p.err24 ? `${p.err24} errors in 24 h` : "", who].filter(Boolean).join("\n");
+    const pos = `grid-column:${Math.floor(j / 2) + 1};grid-row:${j % 2 === 0 ? 2 : 1}`;
+    return `<div class="port${p.up ? " up" : ""}${warn ? " warn" : ""}" style="${pos}" title="${esc(tip)}" role="img" aria-label="${esc(tip.replace(/\n/g, ", "))}"><i></i><b>${p.n}</b><span>${p.up ? spd(p.speed) : ""}</span></div>`;
+  };
+  const copper = ports.filter((p) => !p.combo), combo = ports.filter((p) => p.combo);
+  const blocks = [];
+  for (let i = 0; i < copper.length; i += 8) blocks.push(`<div class="pblock">${copper.slice(i, i + 8).map(cell).join("")}</div>`);
+  if (combo.length) blocks.push(`<div class="pblock sfp">${combo.map(cell).join("")}</div>`);
+  const short = (p) => (p.clients?.length ? esc(p.clients[0]) + (p.clients.length > 1 ? ` +${p.clients.length - 1}` : "") : "link");
+  const legend = ports.filter((p) => p.up).map((p) => `<span class="${p.err24 > 0 || (p.util ?? 0) >= 0.8 ? "warn" : ""}"><b>${p.n}</b> ${short(p)}</span>`).join("");
+  const up = ports.filter((p) => p.up).length;
+  return `<div class="sw"><div class="r"><span>${L(href, esc(name))}</span><span class="mono">${up}/${ports.length} ports up</span></div>
+    <div class="plate">${blocks.join("")}</div><div class="plegend mono dim">${legend}</div></div>`;
 }
 
 function renderMedia(st) {
