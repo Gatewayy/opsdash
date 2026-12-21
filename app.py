@@ -750,12 +750,18 @@ def refresh():
     heartbeat(att, errors)
 
 
+HEARTBEAT = {"at": 0}
+
+
 def heartbeat(att, errors):
     """Tell Uptime Kuma (push monitor 'opsdash heartbeat') this refresh finished, so a stuck or
     stopped opsdash is noticed from outside (Vantage's /healthz idea, without an Access token)."""
     url = CFG.get("kuma_push")
-    if not url:
+    # at most every 2 min: each push is a Kuma DB write, and iridium's disk IO is the constraint
+    # (claude/vps-runbook.md → Disk IO); the monitor allows 300 s + 1 retry
+    if not url or time.time() - HEARTBEAT["at"] < 115:
         return
+    HEARTBEAT["at"] = time.time()
     crit = sum(1 for a in att if a["sev"] == "crit")
     msg = f"{len(COLLECTORS) - len(errors)}/{len(COLLECTORS)} collectors ok, {crit} critical, {len(att)} items"
     # every collector failing means the page shows nothing current: report that as down
