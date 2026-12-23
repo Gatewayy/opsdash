@@ -646,10 +646,13 @@ def refresh_slow():
     except Exception as e:
         data["realloc_error"] = str(e)
     try:
-        # switch port rx + tx errors gained in 24 h (counters reset on a switch reboot; max - min still >= 0)
+        # switch port rx + tx errors gained in 24 h: sum of the increases, so a counter dropping to 0 when a
+        # switch reboots isn't counted (max - min reported old errors as new ones, 2026-12-22)
         errs = {}
         for m in ("unpoller_device_port_receive_errors_total", "unpoller_device_port_transmit_errors_total"):
-            for r in o2(f"SELECT name, port_num, max(value) - min(value) AS d FROM \"{m}\" GROUP BY name, port_num",
+            for r in o2("SELECT name, port_num, sum(CASE WHEN prev IS NULL THEN 0 WHEN value >= prev THEN value - prev "
+                        "ELSE value END) AS d FROM (SELECT name, port_num, value, lag(value) OVER (PARTITION BY name, "
+                        f"port_num ORDER BY _timestamp) AS prev FROM \"{m}\") GROUP BY name, port_num",
                         1440, "metrics", size=500):
                 k = f'{r["name"]}|{r["port_num"]}'
                 errs[k] = errs.get(k, 0) + int(r.get("d") or 0)
