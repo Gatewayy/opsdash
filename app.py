@@ -478,6 +478,26 @@ def c_irc():
                                 for n, v in nets.items()), key=lambda x: x["name"].lower())}, att
 
 
+# Plungarr retries blocked imports every 5 min, so only report one that outlasts two passes.
+IMPORT_BLOCKED_GRACE = 600
+BLOCKED_SINCE = {}  # app -> {download id: epoch s first seen importBlocked}
+
+
+def past_import_grace(name, recs, now=None):
+    """Drop queue records that have been importBlocked for less than the grace period."""
+    now = time.time() if now is None else now
+    old, seen, keep = BLOCKED_SINCE.get(name, {}), {}, []
+    for r in recs:
+        if r.get("trackedDownloadState") == "importBlocked":
+            k = r.get("downloadId") or r.get("id")
+            seen[k] = old.get(k, now)
+            if now - seen[k] < IMPORT_BLOCKED_GRACE:
+                continue
+        keep.append(r)
+    BLOCKED_SINCE[name] = seen
+    return keep
+
+
 def arr(name, ver):
     a = CFG["arr"][name]
     h = {"X-Api-Key": a["key"]}
@@ -490,7 +510,8 @@ def arr(name, ver):
         res["stuck"] = [{"title": r.get("title"), "state": r.get("trackedDownloadState"),
                          "status": r.get("trackedDownloadStatus"),
                          "why": next((msg for m in r.get("statusMessages", []) for msg in m.get("messages", [])), "")}
-                        for r in recs if r.get("trackedDownloadStatus") in ("warning", "error")]
+                        for r in past_import_grace(name, recs)
+                        if r.get("trackedDownloadStatus") in ("warning", "error")]
     return res
 
 
